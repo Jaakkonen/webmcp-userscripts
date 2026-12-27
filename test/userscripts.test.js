@@ -7,7 +7,7 @@ async function load(file, { routes, scripts = [] }) {
   const fetch = async (path, init = {}) => {
     requests.push({ path, ...init });
     const [status, body] = routes(path, init, requests);
-    return { ok: status < 400, status, json: async () => body };
+    return { ok: status < 400, status, json: async () => body, text: async () => body };
   };
   const document = { scripts, modelContext: { registerTool: (tool) => { tools[tool.name] = tool; } } };
   const source = await Bun.file(new URL(`../scripts/${file}`, import.meta.url)).text();
@@ -64,4 +64,150 @@ test("k-ruoka sends the page's build number and separates offers from the normal
   expect(requests[0].headers["X-K-Build-Number"]).toBe("123");
   expect(requests[0].path).toContain("/kaura%20juoma?storeId=N137&offset=0&limit=10");
   expect(products[0]).toMatchObject({ inStore: true, online: false, price: { price: 1.89 }, offers: [{ kind: "batch", price: 3.5, amount: 2 }] });
+});
+
+test("tori parses dehydrated search data and maps region/filter names", async () => {
+  const payload = {
+    queries: [
+      { queryKey: ["navigation-categories"], state: { data: [] } },
+      {
+        queryKey: [{ scope: "search", searchKey: "SEARCH_ID_BAP_COMMON" }],
+        state: {
+          data: {
+            metadata: { result_size: { match_count: 1 }, paging: { current: 1, last: 1 } },
+            docs: [{
+              ad_id: 51630470, heading: "iPhone 16 Pro", price: { amount: 630, currency_code: "EUR" },
+              location: "Niittykumpu, Espoo", brand: "Apple", flags: ["private"], trade_type: "Myydään",
+              labels: [{ text: "Yksityinen" }], timestamp: 1798374648000,
+              canonical_url: "https://www.tori.fi/recommerce/forsale/item/51630470",
+            }],
+          },
+        },
+      },
+    ],
+  };
+  const b64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64");
+  const searchHtml = `<script type="application/json">${b64}</script>`;
+  const { tools, requests } = await load("tori.user.js", {
+    routes: (path) => [200, path],
+  });
+  const bad = await tools.tori_search_listings.execute({ query: "iphone", location: "Narnia" });
+  expect(bad.error).toContain("Unknown location");
+
+  const tori = await load("tori.user.js", {
+    routes: () => [200, searchHtml],
+  });
+  const result = await tori.tools.tori_search_listings.execute({
+    query: "iphone", location: "Uusimaa", condition: "good", priceFrom: 100, priceTo: 700,
+  });
+  expect(result.listings[0]).toMatchObject({ adId: "51630470", price: 630, sellerType: "private" });
+  expect(requests).toHaveLength(0);
+});
+
+test("tori listing parses static router hydration data", async () => {
+  const hydration = {
+    loaderData: {
+      "item-recommerce": {
+        title: "iPhone 16 Pro",
+        price: 630,
+        adViewTypeLabel: "Myydään",
+        disposed: false,
+        description: "Full description here",
+        category: { value: "Matkapuhelimet", parent: { value: "Puhelimet" } },
+        extras: [{ id: "condition", label: "Kunto", value: "Hyvä" }],
+        location: { postalCode: "02200", postalName: "Espoo, Niittykumpu, Uusimaa" },
+      },
+    },
+  };
+  const escaped = JSON.stringify(JSON.stringify(hydration));
+  const html = `<script>window.__staticRouterHydrationData = JSON.parse(${escaped});</script>`;
+  const { tools } = await load("tori.user.js", { routes: () => [200, html] });
+  const item = await tools.tori_get_listing.execute({ adId: "51630470" });
+  expect(item).toMatchObject({
+    adId: "51630470",
+    price: 630,
+    available: true,
+    description: "Full description here",
+    attributes: { Kunto: "Hyvä" },
+    postalCode: "02200",
+    location: "Espoo, Niittykumpu, Uusimaa",
+    category: "Puhelimet > Matkapuhelimet",
+  });
+});
+
+test("verkkokauppa searches outlet items and combines product availability", async () => {
+  const { tools, requests } = await load("verkkokauppa.user.js", {
+    routes: (path) => {
+      if (path.includes("/search?")) {
+        return [200, {
+          totalItems: 1, pageNo: 0, numPages: 1,
+          products: [{
+            pid: 1011470, name: { fi: "iPhone 17 Pro" }, brand: { name: "Apple" },
+            price: { current: 1299, original: 1299 }, eans: ["0195950627176"], warranty: 12,
+            href: { fi: "/fi/product/1011470" },
+            customerReturnsInfo: { id: 1807412, condition: "B", price_with_tax: 1195, warranty: 10, product_extra_info: "" },
+            articles: [{ type: 1, externalId: "1011470-B", price: { current: 1195 }, href: { fi: "/fi/product/1011470?article=1011470-B" } }],
+          }],
+        }];
+      }
+      if (path.includes("/products/1011470")) {
+        return [200, [{ pid: 1011470, name: { fi: "iPhone 17 Pro" }, price: { current: 1299 }, href: { fi: "/fi/product/1011470" } }]];
+      }
+      if (path.includes("/api/v6/availability?pids=1011470")) {
+        return [200, [{
+          status: { og: "available for order" },
+          stocks: {
+            shipment: { isAvailable: false, isPurchasable: true, stock: 0 },
+            pickup: {
+              js: { isAvailable: false, stock: 0 },
+              pir: { isAvailable: true, stock: 5, minEstimate: "PT5M", maxEstimate: "PT25M" },
+              pir_lokerikkonouto: { isAvailable: true, stock: 5 },
+            },
+          },
+        }]];
+      }
+      return [404, {}];
+    },
+  });
+  const search = await tools.verkkokauppa_search_products.execute({ query: "iphone", outlet: true });
+  expect(requests[0].path).toContain("isCustomerReturn=true");
+  expect(search.products[0].outlet).toMatchObject({ outletId: 1807412, condition: "B", price: 1195 });
+
+  const prod = await tools.verkkokauppa_get_product.execute({ pid: 1011470 });
+  expect(prod.pickup.pir).toMatchObject({ store: "Pirkkala", available: true, stock: 5 });
+  expect(prod.pickup.pir_lokerikkonouto).toBeUndefined();
+});
+
+test("power filters stores and outlet products", async () => {
+  const { tools, requests } = await load("power.user.js", {
+    routes: (path) => {
+      if (path === "/api/v2/stores") {
+        return [200, [
+          { storeId: 4725, name: "POWER Tammisto Vantaa", city: "Vantaa", regionName: "Uusimaa", address: "Tammiston Kauppatie 7C", zipCode: "01510", workingSchedule: [{ date: "2026-12-27T00:00:00+01:00", hours: "11 - 18" }] },
+          { storeId: 4738, name: "POWER Kouvola", city: "Kouvola", regionName: "Kymenlaakso", address: "Kouvolankatu 1", zipCode: "45100", workingSchedule: [] },
+        ]];
+      }
+      if (path.startsWith("/api/v2/productlists?")) {
+        return [200, {
+          totalProductCount: 1, isLastPage: true,
+          products: [{
+            productId: 4532293, title: "iPhone 18 Pro", price: 1309.5, manufacturerName: "Apple",
+            outletId: 1404988, outletProductNormalPrice: 1455, outletReason: "Pakkaus avattu",
+            outletStoreId: 4725, outletStoreShort: "POWER Tammisto Vantaa",
+            outletUrl: "/p-4532293/o-1404988/", url: "/p-4532293/",
+          }],
+        }];
+      }
+      return [404, {}];
+    },
+  });
+  const stores = await tools.power_search_stores.execute({ query: "vantaa" });
+  expect(stores.stores).toHaveLength(1);
+  expect(stores.stores[0].storeId).toBe(4725);
+
+  const products = await tools.power_search_products.execute({ query: "iphone", outletStoreId: 4725, sort: "price_asc" });
+  expect(requests[1].path).toContain("o=true");
+  expect(requests[1].path).toContain("os=4725");
+  expect(requests[1].path).toContain("s=1");
+  expect(products.products[0].outlet).toMatchObject({ outletId: 1404988, normalPrice: 1455, store: "POWER Tammisto Vantaa" });
 });

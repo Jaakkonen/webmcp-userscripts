@@ -8,6 +8,9 @@ signed-in browser tab. All tools are read-only.
 | --- | --- |
 | [Sisu](scripts/sisu.user.js) (Aalto University) | `sisu_get_enrolments`, `sisu_get_attainments`, `sisu_get_study_rights`, `sisu_get_study_plans`, `sisu_get_schedule` |
 | [K-Ruoka](scripts/k-ruoka.user.js) | `kruoka_search_stores`, `kruoka_search_products` |
+| [Tori.fi](scripts/tori.user.js) | `tori_search_listings`, `tori_get_listing` |
+| [Verkkokauppa.com](scripts/verkkokauppa.user.js) | `verkkokauppa_search_products`, `verkkokauppa_get_product`, `verkkokauppa_get_outlet_item` |
+| [Power.fi](scripts/power.user.js) | `power_search_stores`, `power_search_products`, `power_get_product`, `power_get_outlet_item` |
 
 ## Use
 
