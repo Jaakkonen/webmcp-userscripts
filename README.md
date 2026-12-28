@@ -11,6 +11,7 @@ signed-in browser tab. All tools are read-only.
 | [Tori.fi](scripts/tori.user.js) | `tori_search_listings`, `tori_get_listing` |
 | [Verkkokauppa.com](scripts/verkkokauppa.user.js) | `verkkokauppa_search_products`, `verkkokauppa_get_product`, `verkkokauppa_get_outlet_item` |
 | [Power.fi](scripts/power.user.js) | `power_search_stores`, `power_search_products`, `power_get_product`, `power_get_outlet_item` |
+| [Gigantti.fi](scripts/gigantti.user.js) | `gigantti_search_products`, `gigantti_search_outlet`, `gigantti_get_product` |
 
 ## Use
 

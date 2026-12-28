@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 // Run a userscript against a fake page and return its tools by name.
-async function load(file, { routes, scripts = [] }) {
+async function load(file, { routes, scripts = [], DOMParser }) {
   const tools = {};
   const requests = [];
   const fetch = async (path, init = {}) => {
@@ -11,7 +11,7 @@ async function load(file, { routes, scripts = [] }) {
   };
   const document = { scripts, modelContext: { registerTool: (tool) => { tools[tool.name] = tool; } } };
   const source = await Bun.file(new URL(`../scripts/${file}`, import.meta.url)).text();
-  new Function("document", "fetch", source)(document, fetch);
+  new Function("document", "fetch", "DOMParser", source)(document, fetch, DOMParser);
   return { tools, requests };
 }
 
@@ -210,4 +210,86 @@ test("power filters stores and outlet products", async () => {
   expect(requests[1].path).toContain("os=4725");
   expect(requests[1].path).toContain("s=1");
   expect(products.products[0].outlet).toMatchObject({ outletId: 1404988, normalPrice: 1455, store: "POWER Tammisto Vantaa" });
+});
+
+test("gigantti searches outlet listings and selects the public Product JSON-LD offer", async () => {
+  const fakeDoc = {
+    body: { textContent: "237 tuotetta" },
+    querySelectorAll(selector) {
+      if (selector === '[data-testid="product-card"]') {
+        return [{
+          textContent: "ASUS V16 Outlet-hinta 1\u202f248\u00a0€ Hinta uutena 1\u202f849\u00a0€ Uudenveroinen - ei alkuperäistä pakkausta",
+          querySelector: (s) => s.includes('a[href^="/product/"]')
+            ? { getAttribute: () => "/product/outlet/asus-v16/994579", textContent: 'ASUS V16 16" pelikannettava' }
+            : null,
+          querySelectorAll: () => [],
+        }];
+      }
+      if (selector === 'script[type="application/ld+json"]') {
+        return [{
+          textContent: JSON.stringify({
+            "@type": "Product",
+            sku: "994579",
+            name: 'ASUS V16 16" pelikannettava',
+            brand: { name: "ASUS" },
+            itemCondition: "https://schema.org/UsedCondition",
+            description: "Asiakaspalautus.",
+            url: "https://www.gigantti.fi/product/outlet/asus-v16/994579",
+            offers: [
+              { price: "994.42", priceCurrency: "EUR", eligibleCustomerType: { "@id": "https://schema.org/Business" } },
+              { price: "1248", priceCurrency: "EUR", availability: "https://schema.org/InStock", eligibleCustomerType: { "@id": "https://schema.org/Public" } },
+            ],
+          }),
+        }];
+      }
+      if (selector === "span.inc-vat") {
+        return [{ textContent: "1\u202f248\u00a0€" }, { textContent: "Hinta uutena 1\u202f849\u00a0€" }];
+      }
+      if (selector === "dl dt") {
+        return [{ textContent: "Korkeus (cm)", nextElementSibling: { tagName: "DD", textContent: "1.8" } }];
+      }
+      return [];
+    },
+    querySelector(selector) {
+      if (selector === '[role="tabpanel"]') return { textContent: "Nouda myymälästä 4 myymälässä" };
+      return null;
+    },
+  };
+  class FakeDOMParser {
+    parseFromString() {
+      return fakeDoc;
+    }
+  }
+  const { tools, requests } = await load("gigantti.user.js", {
+    DOMParser: FakeDOMParser,
+    routes: () => [200, "<html></html>"],
+  });
+  const outlet = await tools.gigantti_search_outlet.execute({
+    condition: "Uudenveroinen - ei alkuperäistä pakkausta",
+    sort: "price-asc",
+    page: 2,
+  });
+  expect(requests[0].path).toContain("/outlet/page-2?");
+  expect(requests[0].path).toContain("sortby=price-asc");
+  expect(requests[0].path).toContain("1%7CbItem.bGradeTitle%5B%5D=");
+  expect(outlet.totalEstimate).toBe(237);
+  expect(outlet.products[0]).toMatchObject({
+    sku: "994579",
+    price: 1248,
+    normalPrice: 1849,
+    isOutlet: true,
+    condition: "Uudenveroinen - ei alkuperäistä pakkausta",
+  });
+
+  const detail = await tools.gigantti_get_product.execute({ url: "/product/outlet/asus-v16/994579" });
+  expect(detail).toMatchObject({
+    sku: "994579",
+    price: 1248,
+    normalPrice: 1849,
+    pickupStoreCount: 4,
+    specs: { "Korkeus (cm)": "1.8" },
+  });
+
+  const badUrl = await tools.gigantti_get_product.execute({ url: "https://example.com/product/123" });
+  expect(badUrl.error).toContain("www.gigantti.fi/product/");
 });
