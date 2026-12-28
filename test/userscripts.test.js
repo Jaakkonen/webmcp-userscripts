@@ -212,84 +212,86 @@ test("power filters stores and outlet products", async () => {
   expect(products.products[0].outlet).toMatchObject({ outletId: 1404988, normalPrice: 1455, store: "POWER Tammisto Vantaa" });
 });
 
-test("gigantti searches outlet listings and selects the public Product JSON-LD offer", async () => {
-  const fakeDoc = {
-    body: { textContent: "237 tuotetta" },
-    querySelectorAll(selector) {
-      if (selector === '[data-testid="product-card"]') {
-        return [{
-          textContent: "ASUS V16 Outlet-hinta 1\u202f248\u00a0€ Hinta uutena 1\u202f849\u00a0€ Uudenveroinen - ei alkuperäistä pakkausta",
-          querySelector: (s) => s.includes('a[href^="/product/"]')
-            ? { getAttribute: () => "/product/outlet/asus-v16/994579", textContent: 'ASUS V16 16" pelikannettava' }
-            : null,
-          querySelectorAll: () => [],
-        }];
-      }
-      if (selector === 'script[type="application/ld+json"]') {
-        return [{
-          textContent: JSON.stringify({
-            "@type": "Product",
-            sku: "994579",
-            name: 'ASUS V16 16" pelikannettava',
-            brand: { name: "ASUS" },
-            itemCondition: "https://schema.org/UsedCondition",
-            description: "Asiakaspalautus.",
-            url: "https://www.gigantti.fi/product/outlet/asus-v16/994579",
-            offers: [
-              { price: "994.42", priceCurrency: "EUR", eligibleCustomerType: { "@id": "https://schema.org/Business" } },
-              { price: "1248", priceCurrency: "EUR", availability: "https://schema.org/InStock", eligibleCustomerType: { "@id": "https://schema.org/Public" } },
-            ],
-          }),
-        }];
-      }
-      if (selector === "span.inc-vat") {
-        return [{ textContent: "1\u202f248\u00a0€" }, { textContent: "Hinta uutena 1\u202f849\u00a0€" }];
-      }
-      if (selector === "dl dt") {
-        return [{ textContent: "Korkeus (cm)", nextElementSibling: { tagName: "DD", textContent: "1.8" } }];
-      }
-      return [];
-    },
-    querySelector(selector) {
-      if (selector === '[role="tabpanel"]') return { textContent: "Nouda myymälästä 4 myymälässä" };
-      return null;
-    },
-  };
-  class FakeDOMParser {
-    parseFromString() {
-      return fakeDoc;
-    }
-  }
+test("gigantti refreshes signed Algolia key once, filters outlet products, and resolves store names", async () => {
+  let keyCalls = 0;
+  let searchCalls = 0;
   const { tools, requests } = await load("gigantti.user.js", {
-    DOMParser: FakeDOMParser,
-    routes: () => [200, "<html></html>"],
+    routes: (path, init) => {
+      if (path === "/api/algolia/signed-api-key") {
+        keyCalls++;
+        return [200, { apiKey: `key-${keyCalls}` }];
+      }
+      if (path.startsWith("/api/trpc/location.getStoreFinderStores")) {
+        return [200, [{ result: { data: { stores: [
+          { id: "4020", displayName: "Gigantti Tampere Kaleva", address: { street: "Rieväkatu", nr: "12", zip: "33540", city: "Tampere" }, url: "/store/kaleva" },
+        ] } } }]];
+      }
+      if (path.includes("/query")) {
+        searchCalls++;
+        if (searchCalls === 1) return [403, {}];
+        const body = JSON.parse(init.body);
+        if (body.hitsPerPage === 0) {
+          return [200, { nbHits: 2, facets: { "bItem.bGradeTitle": { "Uudenveroinen - ei alkuperäistä pakkausta": 2 } } }];
+        }
+        return [200, {
+          nbHits: 1, page: 0, nbPages: 1,
+          hits: [{
+            articleNumber: "994579",
+            articleType: "ZHAB",
+            title: 'ASUS V16 16" pelikannettava',
+            brand: "Asus",
+            GTIN: "1024711636060134",
+            price: { amount: 1248, amountExVat: 994.42, currency: "EUR" },
+            bItem: { bGrade: "B02", bGradeTitle: "Uudenveroinen - ei alkuperäistä pakkausta", bGradeDescription: "Asiakaspalautus.", aItemPrice: 1849 },
+            storesWithStock: ["4020"],
+            wholeSaleStock: { inStock: false, display: "0" },
+            productUrl: "https://www.gigantti.fi/product/outlet/asus-v16/994579",
+          }],
+        }];
+      }
+      if (path.endsWith("/994579")) {
+        return [200, {
+          articleNumber: "994579",
+          articleType: "ZHAB",
+          title: 'ASUS V16 16" pelikannettava',
+          price: { amount: 1248, currency: "EUR" },
+          bItem: { bGrade: "B02", bGradeTitle: "Uudenveroinen - ei alkuperäistä pakkausta", aItemPrice: 1849 },
+          storesWithStock: ["4020"],
+          wholeSaleStock: { inStock: false, display: "0" },
+          shortDescription: "Test desc",
+          bulletPoints: ["RTX 5050"],
+        }];
+      }
+      return [404, {}];
+    },
   });
-  const outlet = await tools.gigantti_search_outlet.execute({
-    condition: "Uudenveroinen - ei alkuperäistä pakkausta",
+
+  const result = await tools.gigantti_search_products.execute({
+    query: "asus",
+    outlet: true,
+    storeId: "4020",
+    maxPrice: 1500,
     sort: "price-asc",
-    page: 2,
   });
-  expect(requests[0].path).toContain("/outlet/page-2?");
-  expect(requests[0].path).toContain("sortby=price-asc");
-  expect(requests[0].path).toContain("1%7CbItem.bGradeTitle%5B%5D=");
-  expect(outlet.totalEstimate).toBe(237);
-  expect(outlet.products[0]).toMatchObject({
+  expect(keyCalls).toBe(2);
+  const queryReq = requests.filter((r) => r.path.includes("/query")).at(-1);
+  expect(queryReq.path).toContain("commerce_b2c_OCFIGIG_price-asc/query");
+  expect(JSON.parse(queryReq.body).filters).toBe("articleType:ZHAB AND storesWithStock:4020 AND price.amount <= 1500");
+  expect(result.products[0]).toMatchObject({
     sku: "994579",
     price: 1248,
-    normalPrice: 1849,
     isOutlet: true,
-    condition: "Uudenveroinen - ei alkuperäistä pakkausta",
+    outlet: { grade: "B02", normalPrice: 1849 },
+    storeIds: ["4020"],
   });
 
-  const detail = await tools.gigantti_get_product.execute({ url: "/product/outlet/asus-v16/994579" });
-  expect(detail).toMatchObject({
-    sku: "994579",
-    price: 1248,
-    normalPrice: 1849,
-    pickupStoreCount: 4,
-    specs: { "Korkeus (cm)": "1.8" },
-  });
+  const conds = await tools.gigantti_list_outlet_conditions.execute({});
+  expect(conds.conditions[0]).toEqual({ label: "Uudenveroinen - ei alkuperäistä pakkausta", count: 2 });
 
-  const badUrl = await tools.gigantti_get_product.execute({ url: "https://example.com/product/123" });
-  expect(badUrl.error).toContain("www.gigantti.fi/product/");
+  const detail = await tools.gigantti_get_product.execute({ skuOrUrl: "https://www.gigantti.fi/product/outlet/asus-v16/994579" });
+  expect(detail.stores[0]).toEqual({ storeId: "4020", name: "Gigantti Tampere Kaleva" });
+  expect(detail.bulletPoints).toEqual(["RTX 5050"]);
+
+  const badSku = await tools.gigantti_get_product.execute({ skuOrUrl: "not-a-sku" });
+  expect(badSku.error).toContain("numeric SKU");
 });

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WebMCP for Gigantti.fi
 // @namespace    https://github.com/Jaakkonen/webmcp-userscripts
-// @version      0.1.0
-// @description  Read-only WebMCP tools for Gigantti.fi: search products, browse Outlet listings with condition/seller/sort filters, and inspect product details.
+// @version      0.2.0
+// @description  Read-only WebMCP tools for Gigantti.fi via its Algolia and tRPC APIs: search stores, products and Outlet items with stock, price and condition filters, and inspect product details.
 // @license      MIT
 // @match        https://www.gigantti.fi/*
 // @updateURL    https://raw.githubusercontent.com/Jaakkonen/webmcp-userscripts/main/scripts/gigantti.user.js
@@ -19,240 +19,273 @@
     return;
   }
 
-  const SORT_VALUES = ["popularity", "price-asc", "price-desc", "wholesalestock_desc", "rating_desc"];
-  const OUTLET_CONDITIONS = [
-    "Uudenveroinen - alkuperäisessä pakkauksessa",
-    "Uudenveroinen - pakkauksessa",
-    "Uudenveroinen - ei alkuperäistä pakkausta",
-    "Käytetty - vähäisiä käytön jälkiä",
-    "Käytetty - käytön jälkiä",
-    "Käytetty - selkeitä käytön jälkiä",
-  ];
+  const ALGOLIA_APP_ID = "Z0FL7R8UBH";
+  const ALGOLIA_BASE = `https://${ALGOLIA_APP_ID}-dsn.algolia.net/1/indexes`;
+  const SORT_INDICES = {
+    popularity: "commerce_b2c_OCFIGIG",
+    "price-asc": "commerce_b2c_OCFIGIG_price-asc",
+    "price-desc": "commerce_b2c_OCFIGIG_price-desc",
+    wholesalestock_desc: "commerce_b2c_OCFIGIG_wholesalestock_desc",
+    rating_desc: "commerce_b2c_OCFIGIG_rating_desc",
+  };
 
-  const normalizeSpace = (text) =>
-    String(text ?? "").replace(/[\u00a0\u202f\s]+/g, " ").trim();
+  let cachedApiKey;
+  let cachedStores;
 
-  function parseEuro(text) {
-    if (text === undefined || text === null) return null;
-    const cleaned = normalizeSpace(text).replace(/[^\d,.-]/g, "");
-    if (!cleaned) return null;
-    const num = Number(cleaned.replace(",", "."));
-    return Number.isFinite(num) ? num : null;
-  }
-
-  function skuFromUrl(url) {
-    const match = String(url ?? "").match(/\/(\d+)(?:[/?#]|$)/);
-    return match ? match[1] : null;
-  }
-
-  function absGiganttiUrl(href) {
-    if (!href) return null;
-    if (href.startsWith("/")) return `https://www.gigantti.fi${href}`;
-    try {
-      const parsed = new URL(href);
-      if (parsed.origin === "https://www.gigantti.fi") return parsed.toString();
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  async function getHtml(path) {
-    const response = await fetch(path, { headers: { Accept: "text/html" } });
-    if (response.status === 404) throw new Error("Not found on Gigantti.fi.");
+  async function fetchApiKey() {
+    const response = await fetch("/api/algolia/signed-api-key", {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
+    });
     if (response.status === 403 || response.status === 429) {
       throw new Error("Gigantti.fi refused the request. Open its browser tab and complete any check shown there.");
     }
-    if (!response.ok) throw new Error(`Gigantti.fi answered HTTP ${response.status}`);
-    return response.text();
+    if (!response.ok) throw new Error(`Gigantti.fi signed-api-key answered HTTP ${response.status}`);
+    const data = await response.json();
+    if (!data?.apiKey) throw new Error("Gigantti.fi did not return an Algolia API key.");
+    cachedApiKey = data.apiKey;
+    return cachedApiKey;
   }
 
-  function parseHtml(html) {
-    return new DOMParser().parseFromString(html, "text/html");
-  }
-
-  function parseProductCards(doc, limit) {
-    const cards = [...doc.querySelectorAll('[data-testid="product-card"]')];
-    return cards.slice(0, limit).map((card) => {
-      const link =
-        card.querySelector('h2 a[href^="/product/"]') ??
-        card.querySelector('a[href^="/product/"]');
-      const href = link?.getAttribute("href") ?? null;
-      const url = absGiganttiUrl(href);
-      const text = normalizeSpace(card.textContent);
-      const outletPriceMatch = text.match(/Outlet-hinta\s*([\d\s,.]+)\s*€/i);
-      const normalPriceMatch = text.match(/Hinta uutena\s*([\d\s,.]+)\s*€/i);
-      const incVat = [...card.querySelectorAll("span.inc-vat")]
-        .map((el) => normalizeSpace(el.textContent))
-        .find((t) => !/Hinta uutena/i.test(t) && /€/.test(t));
-      const price = outletPriceMatch
-        ? parseEuro(outletPriceMatch[1])
-        : parseEuro(incVat);
-      const normalPrice = normalPriceMatch ? parseEuro(normalPriceMatch[1]) : null;
-      const condition = OUTLET_CONDITIONS.find((label) => text.includes(label)) ?? null;
-      return {
-        sku: skuFromUrl(href),
-        name: normalizeSpace(link?.textContent) || null,
-        price,
-        ...(normalPrice !== null && { normalPrice }),
-        currency: "EUR",
-        isOutlet: Boolean(href?.startsWith("/product/outlet/")),
-        ...(condition && { condition }),
-        url,
-      };
+  async function algoliaRequest(path, init = {}, retried = false) {
+    const apiKey = cachedApiKey ?? (await fetchApiKey());
+    const response = await fetch(`${ALGOLIA_BASE}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...(init.body && { "Content-Type": "application/json" }),
+        "x-algolia-application-id": ALGOLIA_APP_ID,
+        "x-algolia-api-key": apiKey,
+        ...(init.headers ?? {}),
+      },
     });
-  }
-
-  function parseTotalCount(doc) {
-    const bodyText = normalizeSpace(doc.body?.textContent ?? "");
-    const match = bodyText.match(/(\d[\d\s]*)\s+tuotetta/i);
-    if (!match) return null;
-    const count = Number(normalizeSpace(match[1]).replace(/\s/g, ""));
-    return Number.isFinite(count) ? count : null;
-  }
-
-  function parseProductJsonLd(doc) {
-    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
-      try {
-        const parsed = JSON.parse(script.textContent);
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        const product = items.find((item) => item?.["@type"] === "Product");
-        if (product) return product;
-      } catch {
-        continue;
-      }
+    // The signed Algolia key expires; refresh once and retry on 403.
+    if (response.status === 403 && !retried) {
+      cachedApiKey = undefined;
+      return algoliaRequest(path, init, true);
     }
-    return null;
+    if (response.status === 404) throw new Error("Not found on Gigantti.fi.");
+    if (!response.ok) throw new Error(`Gigantti.fi search answered HTTP ${response.status}`);
+    return response.json();
+  }
+
+  async function getStores() {
+    if (cachedStores) return cachedStores;
+    const input = encodeURIComponent(JSON.stringify({ "0": { articles: [] } }));
+    const response = await fetch(`/api/trpc/location.getStoreFinderStores?batch=1&input=${input}`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) throw new Error(`Gigantti.fi stores answered HTTP ${response.status}`);
+    const data = await response.json();
+    const stores = data?.[0]?.result?.data?.stores;
+    if (!Array.isArray(stores)) throw new Error("Unexpected Gigantti.fi stores response.");
+    cachedStores = stores;
+    return stores;
+  }
+
+  async function getStoreNameMap() {
+    try {
+      const stores = await getStores();
+      return new Map(stores.map((s) => [String(s.id), s.displayName]));
+    } catch {
+      return new Map();
+    }
+  }
+
+  const quoteFilterValue = (value) => `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+
+  function skuFromInput(value) {
+    const raw = String(value ?? "").trim();
+    if (/^\d+$/.test(raw)) return raw;
+    const match = raw.match(/\/(\d+)(?:[/?#]|$)/);
+    return match ? match[1] : null;
+  }
+
+  function formatHit(hit, storeNames, includeDetails = false) {
+    const storeIds = Array.isArray(hit.storesWithStock) ? hit.storesWithStock.map(String) : [];
+    const stores = storeIds.map((id) => ({
+      storeId: id,
+      name: storeNames.get(id) ?? null,
+    }));
+    const item = {
+      sku: hit.articleNumber ?? hit.objectID ?? null,
+      name: hit.title || hit.name || null,
+      brand: hit.brand ?? null,
+      gtin: hit.GTIN ?? null,
+      price: hit.price?.amount ?? null,
+      currency: hit.price?.currency ?? "EUR",
+      beforePrice: hit.beforePrice?.amount ?? hit.beforePrice ?? null,
+      customerClubPrice: hit.customerClubPrice?.amount ?? hit.customerClubPrice ?? null,
+      seller: hit.sellerName ?? null,
+      onlineInStock: hit.wholeSaleStock?.inStock ?? null,
+      onlineStock: hit.wholeSaleStock?.display ?? null,
+      storeStockCount: storeIds.length,
+      ...(includeDetails ? { stores } : { storeIds }),
+      rating: hit.rating
+        ? { average: hit.rating.averageRating ?? null, reviews: hit.rating.totalReviewCount ?? null }
+        : null,
+      isOutlet: hit.articleType === "ZHAB" || Boolean(hit.bItem),
+      ...(hit.bItem && {
+        outlet: {
+          grade: hit.bItem.bGrade ?? null,
+          condition: hit.bItem.bGradeTitle ?? null,
+          description: hit.bItem.bGradeDescription ?? null,
+          normalPrice: hit.bItem.aItemPrice ?? null,
+        },
+      }),
+      ...(hit.cheapestBItem && { cheapestOutletPrice: hit.cheapestBItem.price?.amount ?? hit.cheapestBItem.price ?? null }),
+      url: hit.productUrl ?? hit.urlB2C ?? null,
+    };
+    if (includeDetails) {
+      item.shortDescription = hit.shortDescription ?? null;
+      item.bulletPoints = Array.isArray(hit.bulletPoints) ? hit.bulletPoints : [];
+      item.earliestIncoming = hit.wholeSaleStock?.earliestIncoming ?? null;
+      item.buyableOnline = hit.isBuyableOnline ?? null;
+      item.collectAtStore = hit.collectAtStore ?? null;
+    }
+    return item;
   }
 
   const tools = [
     {
-      name: "gigantti_search_products",
+      name: "gigantti_search_stores",
       description:
-        "Search Gigantti.fi products. Prices are public (inc. VAT) in euros. Supports sorting and pagination (48 items per page).",
+        "Find Gigantti.fi stores by name, city or street address. Returns storeId values for filtering product or Outlet searches by store stock.",
       properties: {
-        query: { type: "string", minLength: 1, description: "Search words, e.g. iphone, rtx 5080, espresso." },
-        sort: {
-          type: "string",
-          enum: SORT_VALUES,
-          description: "Sort order. Default popularity.",
-        },
-        page: { type: "integer", minimum: 1, description: "Page number (1-indexed, 48 products/page). Default 1." },
-        limit: { type: "integer", minimum: 1, maximum: 48, description: "Most results to return from the page. Default 10." },
+        query: { type: "string", minLength: 1, description: "Store name, city or address, e.g. espoo, kaleva, vantaa." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Most stores to return. Default 10." },
       },
       required: ["query"],
-      async execute({ query, sort = "popularity", page = 1, limit = 10 }) {
-        const params = new URLSearchParams({ q: query });
-        if (sort !== "popularity") params.set("sortby", sort);
-        const basePath = page > 1 ? `/search/page-${page}` : "/search";
-        const doc = parseHtml(await getHtml(`${basePath}?${params.toString()}`));
-        const products = parseProductCards(doc, limit);
+      async execute({ query, limit = 10 }) {
+        const stores = await getStores();
+        const needle = query.trim().toLowerCase();
+        const matches = stores
+          .filter((s) =>
+            [s.displayName, s.address?.city, s.address?.street, s.address?.zip]
+              .filter(Boolean)
+              .some((field) => String(field).toLowerCase().includes(needle)),
+          )
+          .slice(0, limit)
+          .map((s) => ({
+            storeId: String(s.id),
+            name: s.displayName,
+            address: [s.address?.street, s.address?.nr].filter(Boolean).join(" ") || null,
+            zipCode: s.address?.zip ?? null,
+            city: s.address?.city ?? null,
+            collectAtStore: s.collectAtStore ?? null,
+            shipFromStore: s.shipFromStore ?? null,
+            url: s.url ? `https://www.gigantti.fi${s.url}` : null,
+          }));
+        return { stores: matches };
+      },
+    },
+    {
+      name: "gigantti_search_products",
+      description:
+        "Search Gigantti.fi products or Outlet (returned / B-grade) items directly via Gigantti's Algolia search index. Prices are public (inc. VAT) in euros.",
+      properties: {
+        query: { type: "string", description: "Search words, e.g. iphone, rtx 5080. May be empty when browsing Outlet." },
+        outlet: { type: "boolean", description: "Only return Outlet (articleType:ZHAB) items. Default false." },
+        storeId: { type: "string", pattern: "^[0-9]+$", description: "Filter to items in stock at this storeId from gigantti_search_stores." },
+        condition: { type: "string", minLength: 1, description: "Exact Outlet condition grade from gigantti_list_outlet_conditions." },
+        seller: { type: "string", minLength: 1, description: "Filter by sellerName, e.g. Gigantti." },
+        minPrice: { type: "number", minimum: 0, description: "Minimum public price in euros." },
+        maxPrice: { type: "number", minimum: 0, description: "Maximum public price in euros." },
+        inStockOnline: { type: "boolean", description: "Only return items available in online stock." },
+        sort: {
+          type: "string",
+          enum: Object.keys(SORT_INDICES),
+          description: "Sort order. Default popularity.",
+        },
+        page: { type: "integer", minimum: 1, description: "Page number (1-indexed). Default 1." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Results per page. Default 10." },
+      },
+      async execute({
+        query = "",
+        outlet = false,
+        storeId,
+        condition,
+        seller,
+        minPrice,
+        maxPrice,
+        inStockOnline = false,
+        sort = "popularity",
+        page = 1,
+        limit = 10,
+      }) {
+        const filters = [];
+        if (outlet || condition) filters.push("articleType:ZHAB");
+        if (storeId) filters.push(`storesWithStock:${storeId}`);
+        if (condition) filters.push(`bItem.bGradeTitle:${quoteFilterValue(condition)}`);
+        if (seller) filters.push(`sellerName:${quoteFilterValue(seller)}`);
+        if (minPrice !== undefined) filters.push(`price.amount >= ${minPrice}`);
+        if (maxPrice !== undefined) filters.push(`price.amount <= ${maxPrice}`);
+        if (inStockOnline) filters.push("wholeSaleStock.inStock:true");
+
+        const index = SORT_INDICES[sort] ?? SORT_INDICES.popularity;
+        const body = {
+          query,
+          page: page - 1,
+          hitsPerPage: limit,
+          ...(filters.length > 0 && { filters: filters.join(" AND ") }),
+        };
+        const [data, storeNames] = await Promise.all([
+          algoliaRequest(`/${index}/query`, { method: "POST", body: JSON.stringify(body) }),
+          getStoreNameMap(),
+        ]);
         return {
-          page,
-          totalEstimate: parseTotalCount(doc),
-          products,
+          totalHits: data.nbHits ?? 0,
+          page: (data.page ?? 0) + 1,
+          numPages: data.nbPages ?? 0,
+          products: (data.hits ?? []).map((hit) => formatHit(hit, storeNames, false)),
         };
       },
     },
     {
-      name: "gigantti_search_outlet",
-      description:
-        "Browse Gigantti.fi Outlet (returned / B-grade) listings with prices, normal prices, and condition grades. Supports filtering by condition and seller, sorting, and pagination (48 items/page).",
-      properties: {
-        condition: {
-          type: "string",
-          enum: OUTLET_CONDITIONS,
-          description: "Exact Finnish Outlet condition grade label.",
-        },
-        seller: { type: "string", minLength: 1, description: "Optional seller name filter (1|sellerName[])." },
-        sort: {
-          type: "string",
-          enum: SORT_VALUES,
-          description: "Sort order. Default popularity.",
-        },
-        page: { type: "integer", minimum: 1, description: "Page number (1-indexed, 48 products/page). Default 1." },
-        limit: { type: "integer", minimum: 1, maximum: 48, description: "Most results to return from the page. Default 10." },
-      },
-      async execute({ condition, seller, sort = "popularity", page = 1, limit = 10 }) {
-        const params = new URLSearchParams();
-        if (sort !== "popularity") params.set("sortby", sort);
-        if (condition) params.set("1|bItem.bGradeTitle[]", condition);
-        if (seller) params.set("1|sellerName[]", seller);
-        const basePath = page > 1 ? `/outlet/page-${page}` : "/outlet";
-        const query = params.toString();
-        const doc = parseHtml(await getHtml(query ? `${basePath}?${query}` : basePath));
-        const products = parseProductCards(doc, limit);
+      name: "gigantti_list_outlet_conditions",
+      description: "List current Gigantti.fi Outlet condition grade labels and item counts.",
+      properties: {},
+      async execute() {
+        const data = await algoliaRequest(`/${SORT_INDICES.popularity}/query`, {
+          method: "POST",
+          body: JSON.stringify({
+            query: "",
+            hitsPerPage: 0,
+            filters: "articleType:ZHAB",
+            facets: ["bItem.bGradeTitle"],
+            maxValuesPerFacet: 50,
+          }),
+        });
+        const counts = data.facets?.["bItem.bGradeTitle"] ?? {};
         return {
-          page,
-          totalEstimate: parseTotalCount(doc),
-          products,
+          totalOutletItems: data.nbHits ?? 0,
+          conditions: Object.entries(counts)
+            .sort(([, a], [, b]) => b - a)
+            .map(([label, count]) => ({ label, count })),
         };
       },
     },
     {
       name: "gigantti_get_product",
       description:
-        "Get details for one Gigantti.fi product or Outlet item by its /product/... path or https://www.gigantti.fi/product/... URL. Returns public (inc. VAT) price, normal price for Outlet items, condition, description, availability, pickup summary, and specs.",
+        "Get full details and resolved per-store stock for a Gigantti.fi product or Outlet item by SKU or /product/... URL.",
       properties: {
-        url: {
+        skuOrUrl: {
           type: "string",
           minLength: 1,
-          description: "Product URL or relative path from gigantti_search_products / gigantti_search_outlet.",
-        },
-        includeSpecs: {
-          type: "boolean",
-          description: "Include specification dt/dd pairs from the page. Default true.",
+          description: "Product SKU (e.g. 994579) or Gigantti.fi /product/... URL.",
         },
       },
-      required: ["url"],
-      async execute({ url, includeSpecs = true }) {
-        const abs = absGiganttiUrl(url);
-        if (!abs || !new URL(abs).pathname.startsWith("/product/")) {
-          return { error: "url must be a https://www.gigantti.fi/product/... URL or /product/... path." };
-        }
-        const path = new URL(abs).pathname;
-        const doc = parseHtml(await getHtml(path));
-        const ld = parseProductJsonLd(doc);
-        if (!ld) {
-          throw new Error("Could not find Product JSON-LD on the Gigantti.fi product page.");
-        }
-        const offers = Array.isArray(ld.offers) ? ld.offers : ld.offers ? [ld.offers] : [];
-        const publicOffer =
-          offers.find((o) => o.eligibleCustomerType?.["@id"] === "https://schema.org/Public") ??
-          offers[0] ??
-          null;
-        const incVatTexts = [...doc.querySelectorAll("span.inc-vat")].map((el) =>
-          normalizeSpace(el.textContent),
-        );
-        const normalPriceText = incVatTexts.find((t) => /Hinta uutena/i.test(t));
-        const normalPrice = normalPriceText ? parseEuro(normalPriceText) : null;
-        const tabPanelText = normalizeSpace(doc.querySelector('[role="tabpanel"]')?.textContent ?? "");
-        const pickupMatch = tabPanelText.match(/(\d+)\s+myymälässä/i);
-        const specs = {};
-        if (includeSpecs) {
-          for (const dt of doc.querySelectorAll("dl dt")) {
-            const key = normalizeSpace(dt.textContent);
-            const dd = dt.nextElementSibling?.tagName === "DD" ? dt.nextElementSibling : null;
-            const value = normalizeSpace(dd?.textContent);
-            if (key && value && !(key in specs)) specs[key] = value;
-          }
-        }
-        return {
-          sku: ld.sku ?? skuFromUrl(path),
-          name: ld.name ?? null,
-          brand: typeof ld.brand === "object" ? (ld.brand?.name ?? null) : (ld.brand ?? null),
-          gtin: ld.gtin ?? null,
-          mpn: ld.mpn ?? null,
-          price: publicOffer?.price !== undefined ? parseEuro(publicOffer.price) : null,
-          ...(normalPrice !== null && { normalPrice }),
-          currency: publicOffer?.priceCurrency ?? "EUR",
-          itemCondition: ld.itemCondition ?? null,
-          availability: publicOffer?.availability ?? null,
-          pickupStoreCount: pickupMatch ? Number(pickupMatch[1]) : null,
-          description: ld.description ?? null,
-          ...(includeSpecs && { specs }),
-          url: ld.url ?? abs,
-        };
+      required: ["skuOrUrl"],
+      async execute({ skuOrUrl }) {
+        const sku = skuFromInput(skuOrUrl);
+        if (!sku) return { error: "Provide a numeric SKU or a Gigantti.fi /product/.../<sku> URL." };
+        const [hit, storeNames] = await Promise.all([
+          algoliaRequest(`/${SORT_INDICES.popularity}/${encodeURIComponent(sku)}`),
+          getStoreNameMap(),
+        ]);
+        return formatHit(hit, storeNames, true);
       },
     },
   ];
